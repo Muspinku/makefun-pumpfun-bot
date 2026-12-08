@@ -20,6 +20,17 @@
 //   a round trip >= 0.01 SOL, max drawdown <= 50%) with margin, even in a quiet final
 //   window.
 //
+//   End of window: no new entries after minute 355 of the 6 h graded window and
+//   everything is liquidated then, so the final net_pnl is realised, not stuck in
+//   open positions. (v1 had no EOW and kept trading a longer dev dataset.)
+//
+//   Provenance: this is the v1 burst sniper plus the EOW. A championship-playbook
+//   merge (late entry at 25 s+, dev/concentration gates, looser exits) was built,
+//   tested and REJECTED by the data — it admits ~zero trades and loses on every
+//   6 h dev block (see README.md "Why v1, not the playbook merge"). The playbook
+//   protections that survive here are the ones v1 already had: Mark-to-Bid
+//   valuation, determinism by construction, the probe pacer, zero dependencies.
+//
 // Everything is a pure function of the batches the harness sends: no clock, no randomness,
 // no I/O, no iteration over unordered keys. Deterministic by construction, so the two
 // graded executions produce byte-identical action logs.
@@ -98,6 +109,12 @@ export interface Params {
    */
   targetCoins: number;
   paceSecs: number;
+  /** End of window: stop opening positions and liquidate everything this many
+   * seconds after the first batch (minute 355 of the 6 h graded window, 5 min
+   * before it ends). The graded run is a single 6 h window; without this the
+   * bot would keep trading a longer dev dataset. Block-time seconds, never
+   * slots (slot pacing is ~4.7/s). */
+  eowSecs: number;
   /** Size of a guardrail-probe round trip (SOL). */
   paceProbeSol: number;
   maxProbes: number;
@@ -127,7 +144,7 @@ export const DEFAULT_PARAMS: Params = {
   maxExposureSol: 1,
   runMinAge: 100,
   runMaxAge: 500,
-  runMinRqSol: 45,
+  runMinRqSol: 40,
   runMinRqGrowthSol: 10,
   runStakeSol: 0.5,
   runTakeProfit: 0.8,
@@ -139,6 +156,7 @@ export const DEFAULT_PARAMS: Params = {
   scalpMaxOpen: 2,
   targetCoins: 40,
   paceSecs: 21600,
+  eowSecs: 21300,
   paceProbeSol: 0.01,
   maxProbes: 2,
 };
@@ -279,8 +297,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
       const tx = Number(state.txFeeLamports()) / LAMPORTS;
+      // End of window (block-time seconds): no new entries, liquidate all.
+      const eow = firstTime !== null && lastTime !== null && lastTime >= firstTime + p.eowSecs;
 
-      // Exits first: take-profit, stop-loss, trailing stop, time limit.
+      // Exits first: take-profit, stop-loss, trailing stop, time limit, EOW.
       for (const [mint, h] of held) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -304,6 +324,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (value > h.peakValue) h.peakValue = value;
         let exit = h.exiting;
+        if (!exit && eow) exit = true; // minute 355: liquidate everything.
         if (h.sleeve === 'runner') {
           // Bank the spike early (a whale can unwind the whole curve in one slot, far
           // past any stop-loss), cut losers, and trail winners that keep climbing.
@@ -358,6 +379,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       // Runner entries first: young coins already holding a lot of real SOL.
       for (const mint of traded) {
+        if (eow) break;
         if (orders.length >= cap) break;
         if (slotsLeft <= 0 || runnerLeft <= 0) break;
         const curve = state.curves.get(mint);
@@ -398,6 +420,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       // in every sweep it never fired (204 fills = exactly 2 x 102 trips), so it was
       // dead code carrying broken references.
       for (const mint of traded) {
+        if (eow) break;
         if (orders.length >= cap) break;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
@@ -425,7 +448,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
 
       // Guardrail pacing: open a probe when the bot's coins lag the pace.
-      if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
+      if (!eow && probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
         const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
         const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
         if (needCoins) {
